@@ -30,6 +30,7 @@ import {
   type Repayment,
 } from '../../models/index.js';
 import { refundToSavingsInTxn } from '../savings/savings.service.js';
+import { interestPortion } from '../accounting/income.service.js';
 import { accraDay, createdAtFilter } from '../../lib/time.js';
 import {
   DEFAULT_RATES,
@@ -743,6 +744,12 @@ export interface LoanTotals {
   /** Still owed on active and arrears loans. */
   outstanding: number;
   outstandingCount: number;
+  /**
+   * The interest inside `outstanding` — what is not yet earned on those loans,
+   * split the way the balance sheet splits it. `outstanding` less this is the
+   * principal still out.
+   */
+  outstandingInterest: number;
   /** Still owed on loans in arrears alone. */
   arrears: number;
   arrearsCount: number;
@@ -792,7 +799,7 @@ export async function listLoans(query: ListLoansQuery): Promise<{
     filter.$expr = { $gt: ['$collateralAmount', { $ifNull: ['$collateralUsed', 0] }] };
   }
 
-  const [loans, total, byStatus, collateral, dueInFilter] = await Promise.all([
+  const [loans, total, byStatus, collateral, dueInFilter, open] = await Promise.all([
     LoanModel.find(filter)
       .sort({ createdAt: -1 })
       .skip((query.page - 1) * query.limit)
@@ -837,6 +844,12 @@ export async function listLoans(query: ListLoansQuery): Promise<{
       { $group: { _id: null, count: { $sum: 1 }, held: { $sum: '$held' } } },
     ]),
     LoanModel.countDocuments({ ...filter, _id: { $in: dueIds } }),
+    // The open loans' own figures: the interest share is rounded per loan,
+    // as the balance sheet does it, so the two agree to the pesewa.
+    LoanModel.find(
+      { $and: [filter, { status: { $in: ['active', 'arrears'] } }] },
+      { interestAmount: 1, totalDue: 1, totalRepaid: 1 },
+    ).lean(),
   ]);
   const totals: LoanTotals = {
     disbursed: 0,
@@ -844,6 +857,11 @@ export async function listLoans(query: ListLoansQuery): Promise<{
     repaid: 0,
     outstanding: 0,
     outstandingCount: 0,
+    outstandingInterest: open.reduce(
+      (sum, l) =>
+        sum + l.interestAmount - interestPortion(l.totalRepaid, l.interestAmount, l.totalDue),
+      0,
+    ),
     arrears: 0,
     arrearsCount: 0,
     collateralHeld: collateral[0]?.held ?? 0,

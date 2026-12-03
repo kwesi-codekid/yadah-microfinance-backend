@@ -300,6 +300,10 @@ export const loanPaths: ZodOpenApiPathsObject = {
               repaid: z.number().int().describe('Collected against those loans, pesewas'),
               outstanding: z.number().int().describe('Owed on active + arrears loans, pesewas'),
               outstandingCount: z.number().int(),
+              outstandingInterest: z
+                .number()
+                .int()
+                .describe('The interest inside `outstanding`, not yet earned, pesewas'),
               arrears: z.number().int().describe('Owed on arrears loans alone, pesewas'),
               arrearsCount: z.number().int(),
               collateralHeld: z

@@ -188,6 +188,27 @@ describe('repaying from the collateral', () => {
       list.items.reduce((sum, l) => sum + (l.collateralHeld ?? 0), 0),
     );
   });
+
+  it('splits what is outstanding into principal and interest', async () => {
+    await activeLoan(25_000);
+    const list = await loans.listLoans({
+      page: 1,
+      limit: 100,
+      collateralHeld: false,
+      rateDue: false,
+      format: 'json',
+    } as never);
+    const open = list.items.filter((l) => l.status === 'active' || l.status === 'arrears');
+    expect(list.totals.outstandingInterest).toBe(
+      open.reduce(
+        (sum, l) =>
+          sum + l.interestAmount - Math.round((l.totalRepaid * l.interestAmount) / l.totalDue),
+        0,
+      ),
+    );
+    expect(list.totals.outstandingInterest).toBeGreaterThan(0);
+    expect(list.totals.outstandingInterest).toBeLessThan(list.totals.outstanding);
+  });
 });
 
 describe('the office raises the rate (no longer the worker)', () => {
