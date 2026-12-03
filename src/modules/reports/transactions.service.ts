@@ -147,6 +147,8 @@ function buildBranches(
   includePending = false,
   recordedById?: Types.ObjectId,
   includeEntered = false,
+  enteredForId?: Types.ObjectId,
+  enteredOnly = false,
 ): Branch[] {
   const createdAt = { $gte: window.start, $lt: window.end };
   const byCustomer = customerId ? { customerId } : {};
@@ -156,12 +158,21 @@ function buildBranches(
   // Money the office enters for a collector is the collector's: narrowed to a
   // person, the feed shows what is filed under them. The typist sees it too
   // only when asked (`includeEntered`), so it never swells their own totals.
+  // Narrowed to entered money (`enteredOnly`, or `enteredForId` for one
+  // collector's): what is filed under a collector and was typed in by somebody
+  // else — by this person, when one is named.
+  const entered = enteredOnly || enteredForId !== undefined;
   const byOrEntered = (field: string) =>
-    !recordedById
-      ? {}
-      : includeEntered
-        ? { $or: [{ [field]: recordedById }, { enteredById: recordedById }] }
-        : { [field]: recordedById };
+    entered
+      ? {
+          ...(enteredForId ? { [field]: enteredForId } : {}),
+          enteredById: recordedById ?? { $ne: null },
+        }
+      : !recordedById
+        ? {}
+        : includeEntered
+          ? { $or: [{ [field]: recordedById }, { enteredById: recordedById }] }
+          : { [field]: recordedById };
   const wanted = new Set<TxnModule>(modules ?? [...TXN_MODULES]);
   const branches: Branch[] = [];
 
@@ -562,8 +573,14 @@ function buildBranches(
     });
   }
 
+  // Only three kinds of entry are ever typed in for somebody else. Every other
+  // branch has no notion of it, so it is dropped rather than left unfiltered.
+  if (entered) return branches.filter((b) => ENTERED_FOR_COLLS.has(b.coll));
   return branches;
 }
+
+/** The collections whose rows carry `enteredById`. */
+const ENTERED_FOR_COLLS = new Set(['susu-deposits', 'savings-txns', 'repayments']);
 
 /**
  * Every money row in a window, as aggregation stages to prepend to a pipeline
@@ -834,6 +851,8 @@ export async function listTransactions(query: TransactionsQuery): Promise<Transa
     query.includePending,
     query.recordedById,
     query.includeEntered,
+    query.enteredForId,
+    query.enteredOnly,
   );
   return runFeed(window, branches, query.page, query.limit);
 }
@@ -909,6 +928,8 @@ export async function transactionsCsvRows(
     query.includePending,
     query.recordedById,
     query.includeEntered,
+    query.enteredForId,
+    query.enteredOnly,
   );
   const raw = await SusuDepositModel.aggregate<RawRow>([
     ...unionStages(branches),

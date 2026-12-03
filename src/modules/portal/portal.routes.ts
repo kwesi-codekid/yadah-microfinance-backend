@@ -97,6 +97,7 @@ portalRouter.get('/transactions', validate({ query: pagination }), (req, res, ne
     customerId: new Types.ObjectId(getPortalAuth(req).sub),
     includePending: true,
     includeEntered: false,
+    enteredOnly: false,
     format: 'json',
   })
     .then((feed) => res.json(feed))

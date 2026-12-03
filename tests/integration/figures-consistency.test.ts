@@ -288,6 +288,7 @@ describe('the same figure reads the same everywhere', () => {
         limit: 1,
         includePending: false,
         includeEntered: false,
+        enteredOnly: false,
         format: 'json',
       } as never),
       profitAndLoss('2020-01-01', today),
@@ -383,6 +384,7 @@ describe('the same figure reads the same everywhere', () => {
         limit: 500,
         includePending: false,
         includeEntered: false,
+        enteredOnly: false,
         format: 'json',
       } as never),
     ]);
@@ -477,6 +479,7 @@ describe('the Reports page reads the same books', () => {
         limit: 500,
         includePending: false,
         includeEntered: false,
+        enteredOnly: false,
         format: 'json',
       } as never),
     ]);

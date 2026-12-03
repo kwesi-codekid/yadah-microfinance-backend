@@ -43,6 +43,18 @@ export const transactionsQuery = pagination
      */
     includeEntered: booleanFlag,
     /**
+     * Only what was typed in for this collector: the entries filed under them
+     * that somebody else entered. With `recordedById` (or for anyone but the
+     * office, who is always themselves) it is that one typist's entries for
+     * the collector — the attendant picking one collector out of their day.
+     */
+    enteredForId: objectId.optional(),
+    /**
+     * Only what was typed in for collectors, whichever collector — the same
+     * narrowing as `enteredForId` without naming one.
+     */
+    enteredOnly: booleanFlag,
+    /**
      * Include Paystack charges that have not been applied yet. Off by default:
      * these rows are money that has not moved, and they are excluded from
      * `totals` even when shown.

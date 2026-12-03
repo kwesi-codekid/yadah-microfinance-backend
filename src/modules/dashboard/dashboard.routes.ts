@@ -104,6 +104,7 @@ dashboardRouter.get('/recent-transactions', validate({ query: recentQuery }), (r
     limit: query.limit,
     includePending: query.includePending,
     includeEntered: false,
+    enteredOnly: false,
     format: 'json',
   })
     .then((feed) => res.json({ items: feed.items, totals: feed.totals }))

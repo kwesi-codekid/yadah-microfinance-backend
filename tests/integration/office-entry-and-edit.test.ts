@@ -331,6 +331,30 @@ describe('entering for a collector', () => {
     expect(typed.items.find((r) => r.type === 'loan-repayment')?.recordedByName).toBe(
       'Feed Collector',
     );
+
+    // Picking one collector out of the attendant's day: only what they typed
+    // in for that collector, and nothing for a collector they entered nothing for.
+    const forCollector = await listTransactions({
+      ...query,
+      recordedById: new Types.ObjectId(typist.sub),
+      enteredForId: new Types.ObjectId(fresh.sub),
+    });
+    expect(forCollector.items.map((r) => r.type)).toEqual(['loan-repayment']);
+    expect(forCollector.totals.in.amount).toBe(1_000);
+    const forAnother = await listTransactions({
+      ...query,
+      recordedById: new Types.ObjectId(typist.sub),
+      enteredForId: new Types.ObjectId(),
+    });
+    expect(forAnother.total).toBe(0);
+    // And every collector at once: all they typed in for collectors, nothing else.
+    const forAll = await listTransactions({
+      ...query,
+      recordedById: new Types.ObjectId(typist.sub),
+      enteredOnly: true,
+    });
+    expect(forAll.items.map((r) => r.type)).toEqual(['loan-repayment']);
+    expect(forAll.items[0]?.enteredByName).toBe('Feed Attendant');
   });
 });
 
