@@ -36,7 +36,7 @@ reportsRouter.get('/transactions', validate({ query: transactionsQuery }), (req,
           filename: 'transactions',
           payload: null,
           rows,
-          moneyKeys: ['amount', 'fee', 'balanceAfter'],
+          moneyKeys: ['amount', 'fee', 'interest', 'balanceAfter'],
           sheet: 'Transactions',
         }),
       )
@@ -44,7 +44,7 @@ reportsRouter.get('/transactions', validate({ query: transactionsQuery }), (req,
     return;
   }
   transactionsService
-    .listTransactions(query)
+    .listTransactions(query, transactionsService.totalsOptionsFor(getAuth(req)))
     .then((feed) => res.json(feed))
     .catch(next);
 });

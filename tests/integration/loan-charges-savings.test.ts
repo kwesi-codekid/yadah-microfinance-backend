@@ -9,6 +9,7 @@ import * as savings from '../../src/modules/savings/savings.service.js';
 import { listTransactions } from '../../src/modules/reports/transactions.service.js';
 import { commissionEarned } from '../../src/modules/reports/reports.service.js';
 import { balanceSheet } from '../../src/modules/accounting/balance-sheet.service.js';
+import { dashboardMetrics } from '../../src/modules/dashboard/dashboard.service.js';
 import {
   asOfficer,
   makeCustomer,
@@ -106,6 +107,65 @@ describe('processing fee and cash collateral', () => {
 
     const revenue = await commissionEarned(accraDay(), accraDay());
     expect(revenue.loanProcessingFees.amount).toBeGreaterThanOrEqual(7_500);
+  });
+
+  // Client decision, 4 Dec 2026: revenue is not cash in. The fee is still
+  // physical cash (`in`), reported beside it as `revenueIn` so every Cash in
+  // card can leave it out.
+  it('keeps the fee out of cash in, though it is still cash received', async () => {
+    const customerId = await makeCustomer(true);
+    await activeLoan(customerId, { processingFee: 7_500, collateralAmount: 50_000 });
+    const feed = await listTransactions({
+      customerId,
+      page: 1,
+      limit: 50,
+      includePending: false,
+      format: 'json',
+    } as never);
+    expect(feed.totals.in).toEqual({ count: 2, amount: 57_500 }); // the drawer's cash
+    expect(feed.totals.revenueIn).toBe(7_500);
+    expect(feed.totals.in.amount - feed.totals.revenueIn).toBe(50_000); // Cash in card
+
+    const before = await dashboardMetrics();
+    await activeLoan(await makeCustomer(true), { processingFee: 2_000, collateralAmount: 30_000 });
+    const after = await dashboardMetrics();
+    expect(after.today.cashIn.amount - before.today.cashIn.amount).toBe(30_000);
+    expect(after.today.cashIn.count - before.today.cashIn.count).toBe(1);
+    expect(after.today.in.loanCharges.amount - before.today.in.loanCharges.amount).toBe(30_000);
+    expect(
+      after.monthToDate.loanProcessingFees.amount - before.monthToDate.loanProcessingFees.amount,
+    ).toBe(2_000);
+  });
+
+  // Same decision: the interest inside a repayment is revenue, not cash in.
+  it('keeps the interest in a cash repayment out of cash in', async () => {
+    const customerId = await makeCustomer(true);
+    // GH₵1,000 over 3 months at 10%: GH₵100 interest in GH₵1,100 owed.
+    const loanId = await activeLoan(customerId, { processingFee: 0 });
+    const before = await dashboardMetrics();
+    await loans.repayCash(officer, loanId, 55_000, randomUUID(), 'cash');
+    const after = await dashboardMetrics();
+
+    const feed = await listTransactions({
+      customerId,
+      module: 'loans',
+      page: 1,
+      limit: 50,
+      includePending: false,
+      format: 'json',
+    } as never);
+    const repayment = feed.items.find((r) => r.type === 'loan-repayment');
+    expect(repayment).toMatchObject({ amount: 55_000, interest: 5_000, direction: 'in' });
+    expect(feed.totals.in.amount).toBe(55_000); // the drawer's cash
+    expect(feed.totals.interestCollected).toBe(5_000);
+    expect(feed.totals.revenueIn).toBe(5_000);
+    expect(feed.totals.in.amount - feed.totals.revenueIn).toBe(50_000); // Cash in card
+
+    expect(after.today.cashIn.amount - before.today.cashIn.amount).toBe(50_000);
+    expect(after.today.in.loanRepayments.amount - before.today.in.loanRepayments.amount).toBe(
+      50_000,
+    );
+    expect(after.monthToDate.interest - before.monthToDate.interest).toBe(5_000);
   });
 
   it('are refused nowhere when left out — zero is the same as none', async () => {

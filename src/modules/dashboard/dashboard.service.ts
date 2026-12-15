@@ -10,8 +10,9 @@ import {
 } from '../../models/index.js';
 import { remainingOn } from '../hire-purchase/hp.service.js';
 import { commissionEarned } from '../reports/reports.service.js';
-import { transactionGroups } from '../reports/transactions.service.js';
-import type { TxnType } from '../../domain/transactions.js';
+import { interestEarned } from '../accounting/income.service.js';
+import { transactionGroups, type TxnGroupSummary } from '../reports/transactions.service.js';
+import { isWhollyRevenue, revenueInCash, type TxnType } from '../../domain/transactions.js';
 
 /**
  * The admin dashboard summary. One REST endpoint, computed fresh on every call
@@ -61,7 +62,7 @@ export interface DashboardMetrics {
       susuDeposits: CountAmount;
       savingsDeposits: CountAmount;
       loanRepayments: CountAmount;
-      /** Processing fees and cash collateral taken as loans went out. */
+      /** Cash collateral taken as loans went out. Processing fees are revenue, not here. */
       loanCharges: CountAmount;
       hpPayments: CountAmount;
       /** Outright counter sales. */
@@ -90,6 +91,11 @@ export interface DashboardMetrics {
     outrightSalesProfit: CountAmount;
     /** Processing fees on loans that went out this month. */
     loanProcessingFees: CountAmount;
+    /**
+     * Interest repaid this month on loans and HP agreements, recognised as
+     * repaid. Revenue, so it is left out of cash in (client decision, 4 Dec 2026).
+     */
+    interest: number;
     totalRevenue: number;
   };
   /** Live position — computed from account state, not from the feed. */
@@ -129,7 +135,8 @@ const IN_BUCKET: Partial<Record<TxnType, keyof DashboardMetrics['today']['in']>>
   'susu-deposit': 'susuDeposits',
   'savings-deposit': 'savingsDeposits',
   'loan-repayment': 'loanRepayments',
-  'loan-fee': 'loanCharges',
+  // The processing fee is revenue, not cash in (client decision, 4 Dec 2026):
+  // it shows in monthToDate.loanProcessingFees, never here.
   'loan-collateral': 'loanCharges',
   'hp-sale': 'counterSales',
   'hp-deposit': 'hpPayments',
@@ -146,6 +153,21 @@ const OUT_BUCKET: Partial<Record<TxnType, keyof DashboardMetrics['today']['out']
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Cash in with the revenue taken out (client decision, 4 Dec 2026): what
+ * customers paid in that is theirs or repays what they owe. A loan processing
+ * fee is revenue in full, so its row adds nothing to the count either.
+ */
+function cashInLessRevenue(summary: TxnGroupSummary): CountAmount {
+  const wholeRevenueRows = summary.groups
+    .filter((g) => g.direction === 'in' && isWhollyRevenue(g.type))
+    .reduce((sum, g) => sum + g.count, 0);
+  return {
+    count: summary.totals.in.count - wholeRevenueRows,
+    amount: summary.totals.in.amount - summary.totals.revenueIn,
+  };
+}
 
 /**
  * Day-on-day change as a percentage, rounded to one decimal. Null when the
@@ -171,6 +193,7 @@ export async function dashboardMetrics(): Promise<DashboardMetrics> {
     savingsGroups,
     loanGroups,
     openHp,
+    interest,
   ] = await Promise.all([
     transactionGroups(day, day),
     transactionGroups(priorDay, priorDay),
@@ -200,12 +223,13 @@ export async function dashboardMetrics(): Promise<DashboardMetrics> {
       },
     ]),
     HpAgreementModel.find({ status: { $in: ['active', 'in-arrears'] }, ...NOT_TRASHED }),
+    interestEarned(monthStart, day),
   ]);
 
   // ---- today's cash movement, bucketed by source
   const today: DashboardMetrics['today'] = {
     day,
-    cashIn: { ...todayGroups.totals.in },
+    cashIn: cashInLessRevenue(todayGroups),
     cashOut: { ...todayGroups.totals.out },
     internalMoves: { ...todayGroups.totals.internal },
     in: {
@@ -228,7 +252,9 @@ export async function dashboardMetrics(): Promise<DashboardMetrics> {
       const bucket = IN_BUCKET[g.type];
       if (bucket) {
         today.in[bucket].count += g.count;
-        today.in[bucket].amount += g.amount;
+        // A susu deposit's commission, a repayment's interest and a counter
+        // sale's profit are revenue, not cash in.
+        today.in[bucket].amount += g.amount - revenueInCash(g.type, g.direction, g);
       }
     } else if (g.direction === 'out') {
       const bucket = OUT_BUCKET[g.type];
@@ -280,7 +306,7 @@ export async function dashboardMetrics(): Promise<DashboardMetrics> {
     },
   };
 
-  const yesterday = { day: priorDay, cashIn: { ...priorGroups.totals.in } };
+  const yesterday = { day: priorDay, cashIn: cashInLessRevenue(priorGroups) };
 
   return {
     kpis: {
@@ -307,7 +333,8 @@ export async function dashboardMetrics(): Promise<DashboardMetrics> {
       savingsFees: revenue.savingsFees,
       outrightSalesProfit: revenue.outrightSalesProfit,
       loanProcessingFees: revenue.loanProcessingFees,
-      totalRevenue: revenue.totalRevenue,
+      interest: interest.total,
+      totalRevenue: revenue.totalRevenue + interest.total,
     },
     portfolio,
     generatedAt: new Date(),

@@ -53,8 +53,12 @@ export const applyBody = z
     guarantor: guarantorDetails.optional(),
     /** Or several people, by name and phone, the first one first. */
     guarantors: z.array(guarantorDetails).min(1).max(10).optional(),
-    /** A picture of the customer's signature on the application, from POST /uploads/images?kind=signature. */
-    signatureUrl: uploadedImageUrl,
+    /**
+     * A picture of the customer's signature on the application, from
+     * POST /uploads/images?kind=signature. Not required (client decision,
+     * 3 Dec 2026): kept when one is taken.
+     */
+    signatureUrl: uploadedImageUrl.optional(),
     ...loanCharges,
   })
   .check((ctx) => {

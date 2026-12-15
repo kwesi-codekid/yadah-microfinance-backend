@@ -1,5 +1,11 @@
 import type { PipelineStage, Types } from 'mongoose';
-import { directionOf, type TxnDirection, type TxnType } from '../../domain/transactions.js';
+import {
+  directionOf,
+  isWhollyRevenue,
+  revenueInCash,
+  type TxnDirection,
+  type TxnType,
+} from '../../domain/transactions.js';
 import { ReconciliationModel, SusuDepositModel, UserModel } from '../../models/index.js';
 import { buildFeedUnion } from '../reports/transactions.service.js';
 import type { SeriesQuery } from './dashboard.schemas.js';
@@ -111,6 +117,9 @@ interface SeriesGroup {
   _id: { key: string; type: TxnType; channel: string | null; detail: string | null };
   count: number;
   amount: number;
+  fee: number;
+  interest: number;
+  profit: number;
 }
 
 interface ReconGroup {
@@ -144,6 +153,9 @@ export async function cashSeries(query: SeriesQuery): Promise<CashSeries> {
       },
       count: { $sum: 1 },
       amount: { $sum: '$amount' },
+      fee: { $sum: { $ifNull: ['$fee', 0] } },
+      interest: { $sum: { $ifNull: ['$interest', 0] } },
+      profit: { $sum: { $ifNull: ['$profit', 0] } },
     },
   };
 
@@ -180,9 +192,14 @@ export async function cashSeries(query: SeriesQuery): Promise<CashSeries> {
   for (const g of txnGroups) {
     const point = points.get(g._id.key);
     if (!point) continue; // a bucket edge outside the requested range
-    const field = DIRECTION_FIELD[directionOf(g._id.type, g._id.channel, g._id.detail)];
+    const direction = directionOf(g._id.type, g._id.channel, g._id.detail);
+    const field = DIRECTION_FIELD[direction];
+    // Revenue is not cash in (client decision, 4 Dec 2026): a processing fee
+    // drops out whole; a susu deposit's commission and a repayment's interest
+    // and a counter sale's profit drop out of the payment they came in.
+    if (direction === 'in' && isWhollyRevenue(g._id.type)) continue;
     point[field].count += g.count;
-    point[field].amount += g.amount;
+    point[field].amount += g.amount - revenueInCash(g._id.type, direction, g);
   }
   for (const row of reconRows) {
     const point = points.get(bucketKeyOfDay(row._id, bucket));

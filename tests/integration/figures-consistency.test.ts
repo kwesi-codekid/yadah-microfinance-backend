@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { Types } from 'mongoose';
+import { revenueInCash } from '../../src/domain/transactions.js';
 import { accraDay } from '../../src/lib/time.js';
 import { LoanModel, SusuDepositModel } from '../../src/models/index.js';
 import { balanceSheet, profitAndLoss } from '../../src/modules/accounting/balance-sheet.service.js';
@@ -377,16 +378,21 @@ describe('the same figure reads the same everywhere', () => {
       commissionBalance(today),
       collectionsByStaff(today, today),
       susu.listAccounts(officer, { page: 1, limit: 1, format: 'json' } as never),
-      listTransactions({
-        from: today,
-        to: today,
-        page: 1,
-        limit: 500,
-        includePending: false,
-        includeEntered: false,
-        enteredOnly: false,
-        format: 'json',
-      } as never),
+      // The office's view, as the Transactions page shows it: sales profit
+      // counted as revenue, the same way the dashboard counts it.
+      listTransactions(
+        {
+          from: today,
+          to: today,
+          page: 1,
+          limit: 500,
+          includePending: false,
+          includeEntered: false,
+          enteredOnly: false,
+          format: 'json',
+        } as never,
+        { salesProfit: true },
+      ),
     ]);
     same(
       'susu held: counter dashboard vs office dashboard',
@@ -429,17 +435,16 @@ describe('the same figure reads the same everywhere', () => {
       allTime.susuCommission.amount,
     );
     same('commission account: commission page vs dashboard', held.balance, dash.cash.commission);
-    same(
-      'cash in today: dashboard tile vs ledger',
-      metrics.today.cashIn.amount,
-      wholeFeed.totals.in.amount,
-    );
+    // Cash in leaves the revenue out (client decision, 4 Dec 2026): the
+    // ledger's `in` is the drawer's cash, `revenueIn` the part that is revenue.
+    const ledgerCashIn = wholeFeed.totals.in.amount - wholeFeed.totals.revenueIn;
+    same('cash in today: dashboard tile vs ledger', metrics.today.cashIn.amount, ledgerCashIn);
     same(
       'cash out today: dashboard vs ledger',
       metrics.today.cashOut.amount,
       wholeFeed.totals.out.amount,
     );
-    same('cash in today: chart vs ledger', series.totals.cashIn.amount, wholeFeed.totals.in.amount);
+    same('cash in today: chart vs ledger', series.totals.cashIn.amount, ledgerCashIn);
     same(
       'cash out today: chart vs ledger',
       series.totals.cashOut.amount,
@@ -472,16 +477,20 @@ describe('the Reports page reads the same books', () => {
         format: 'json',
       } as never),
       profitAndLoss(report.from, report.to),
-      listTransactions({
-        from: report.from,
-        to: report.to,
-        page: 1,
-        limit: 500,
-        includePending: false,
-        includeEntered: false,
-        enteredOnly: false,
-        format: 'json',
-      } as never),
+      // The office's view, like the Reports page: sales profit counted.
+      listTransactions(
+        {
+          from: report.from,
+          to: report.to,
+          page: 1,
+          limit: 500,
+          includePending: false,
+          includeEntered: false,
+          enteredOnly: false,
+          format: 'json',
+        } as never,
+        { salesProfit: true },
+      ),
     ]);
     const mismatches: string[] = [];
     const same = (name: string, a: number, b: number): void => {
@@ -525,21 +534,25 @@ describe('the Reports page reads the same books', () => {
       cash(['loan-disbursement'], 'out'),
     );
     same('revenue vs the profit and loss', report.kpis.revenue, pl.income.total);
+    // Cash in leaves the revenue out (client decisions, 4 and 15 Dec 2026):
+    // a deposit's commission, a repayment's interest, a sale's profit. Rows
+    // carry the first two; the profit is only ever in the office's totals.
+    const bookTypes = [
+      'susu-deposit',
+      'savings-deposit',
+      'loan-repayment',
+      'hp-deposit',
+      'hp-installment',
+      'hp-redemption',
+      'hp-sale',
+    ];
+    const revenueInRows = feed.items
+      .filter((r) => bookTypes.includes(r.type) && r.direction === 'in')
+      .reduce((sum, r) => sum + revenueInCash(r.type, r.direction, r), 0);
     same(
       'money moved by book vs the ledger cash in',
       report.flow.reduce((sum, m) => sum + m.susu + m.savings + m.loans + m.hp + m.sales, 0),
-      cash(
-        [
-          'susu-deposit',
-          'savings-deposit',
-          'loan-repayment',
-          'hp-deposit',
-          'hp-installment',
-          'hp-redemption',
-          'hp-sale',
-        ],
-        'in',
-      ),
+      cash(bookTypes, 'in') - revenueInRows - (feed.totals.salesProfit ?? 0),
     );
     expect(mismatches).toEqual([]);
     // The savings balance a month ago is today's less what moved since.

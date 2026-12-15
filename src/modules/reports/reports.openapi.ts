@@ -34,6 +34,14 @@ export const unifiedTransaction = z
           'progress when the account closed; on a susu-commission row, a plan stopped ' +
           'mid-cycle (no cash moves).',
       ),
+    interest: z
+      .number()
+      .int()
+      .describe(
+        'Integer pesewas. The interest inside `amount` on a loan repayment or an HP ' +
+          'instalment/redemption: amount × interest ÷ total owed, rounded per payment. ' +
+          'Revenue, not cash in. 0 on every other row.',
+      ),
     status: z
       .enum(TXN_STATUSES)
       .describe(
@@ -94,7 +102,35 @@ export const txnTotals = z
     feesCollected: z
       .number()
       .int()
-      .describe('Charges kept in the range: savings fees plus susu commissions'),
+      .describe(
+        'Charges kept in the range: savings fees, susu commissions and loan processing fees',
+      ),
+    revenueIn: z
+      .number()
+      .int()
+      .describe(
+        'The part of `in.amount` that is revenue: loan processing fees, the susu ' +
+          'commission inside a deposit, the interest inside cash loan repayments and ' +
+          'HP instalments, and (office only) counter-sale profit. `in` is the physical cash received; a "Cash in" figure is ' +
+          '`in.amount − revenueIn`, with the revenue shown under Revenue alone',
+      ),
+    interestCollected: z
+      .number()
+      .int()
+      .describe(
+        'Interest earned in the range: the interest share of every loan repayment and HP ' +
+          'instalment/redemption, however paid',
+      ),
+    salesProfit: z
+      .number()
+      .int()
+      .optional()
+      .describe(
+        'Office only (admin, manager): profit on counter sales in the range, price less ' +
+          'cost, voided sales excluded — and then part of `revenueIn`. Absent for every ' +
+          'other caller, whose cash in keeps the whole sale price. ' +
+          'Revenue = feesCollected + interestCollected + salesProfit',
+      ),
   })
   .meta({ id: 'TransactionTotals' });
 

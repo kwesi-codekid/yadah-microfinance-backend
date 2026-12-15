@@ -6,6 +6,7 @@ import * as hp from '../../src/modules/hire-purchase/hp.service.js';
 import { commissionEarned } from '../../src/modules/reports/reports.service.js';
 import { listTransactions } from '../../src/modules/reports/transactions.service.js';
 import { accraDay } from '../../src/lib/time.js';
+import { dashboardMetrics } from '../../src/modules/dashboard/dashboard.service.js';
 import { asOfficer, makeCustomer, setupDb, teardownDb } from './helpers.js';
 
 beforeAll(setupDb);
@@ -347,6 +348,50 @@ describe('sales in the wider reporting', () => {
 
     const final = await commissionEarned(today, today);
     expect(final.outrightSalesProfit.amount).toBe(after.outrightSalesProfit.amount);
+  });
+
+  // Client decision, 15 Dec 2026: the profit is revenue, not cash in — and,
+  // like the P&L, the office's alone to see.
+  it('moves the profit from cash in to revenue for the office only', async () => {
+    const query = {
+      page: 1,
+      limit: 100,
+      from: today,
+      to: today,
+      module: 'hire-purchase',
+      format: 'json',
+    } as never;
+    const officeBefore = await listTransactions(query, { salesProfit: true });
+    const staffBefore = await listTransactions(query);
+    const dashBefore = await dashboardMetrics();
+
+    const itemId = await makeItem(10, 10_000, 6_000);
+    const { sale } = await hp.recordSale(officer, {
+      buyerName: 'Revenue Buyer',
+      lines: [{ itemId, quantity: 1 }],
+      idempotencyKey: randomUUID(),
+      channel: 'cash',
+    });
+
+    const office = await listTransactions(query, { salesProfit: true });
+    const staff = await listTransactions(query);
+    const dash = await dashboardMetrics();
+
+    // The drawer took the whole price either way.
+    expect(office.totals.in.amount - officeBefore.totals.in.amount).toBe(10_000);
+    expect(staff.totals.in.amount - staffBefore.totals.in.amount).toBe(10_000);
+    // The office sees 4,000 of it as revenue, 6,000 as cash in.
+    expect((office.totals.salesProfit ?? 0) - (officeBefore.totals.salesProfit ?? 0)).toBe(4_000);
+    expect(office.totals.revenueIn - officeBefore.totals.revenueIn).toBe(4_000);
+    // Nobody else is told the margin, and no row carries it.
+    expect(staff.totals.salesProfit).toBeUndefined();
+    expect(staff.totals.revenueIn - staffBefore.totals.revenueIn).toBe(0);
+    const row = office.items.find((r) => r.ref.id === sale.id);
+    expect(row).toBeDefined();
+    expect(row).not.toHaveProperty('profit');
+
+    expect(dash.today.in.counterSales.amount - dashBefore.today.in.counterSales.amount).toBe(6_000);
+    expect(dash.today.cashIn.amount - dashBefore.today.cashIn.amount).toBe(6_000);
   });
 
   it('summarises revenue and profit across the whole filter', async () => {

@@ -1,5 +1,5 @@
 import type { PipelineStage, Types } from 'mongoose';
-import { directionOf, type TxnType } from '../../domain/transactions.js';
+import { directionOf, revenueInCash, type TxnType } from '../../domain/transactions.js';
 import { accraDay } from '../../lib/time.js';
 import {
   CustomerModel,
@@ -199,6 +199,9 @@ interface FeedGroup {
   };
   amount: number;
   count: number;
+  fee: number;
+  interest: number;
+  profit: number;
 }
 
 const SYSTEM_ACTOR_HEX = '000000000000000000000000';
@@ -227,6 +230,10 @@ export async function reportsOverview(period: OverviewPeriod): Promise<ReportsOv
       },
       amount: { $sum: '$amount' },
       count: { $sum: 1 },
+      // The revenue inside the amounts, so "cash in" can leave it out.
+      fee: { $sum: { $ifNull: ['$fee', 0] } },
+      interest: { $sum: { $ifNull: ['$interest', 0] } },
+      profit: { $sum: { $ifNull: ['$profit', 0] } },
     },
   };
 
@@ -365,6 +372,19 @@ export async function reportsOverview(period: OverviewPeriod): Promise<ReportsOv
       ),
       (g) => g.amount,
     );
+  /**
+   * Cash in with the revenue taken out (client decisions, 4 and 15 Dec 2026):
+   * no susu commission, no interest, no counter-sale profit. The Reports page
+   * is the office's, so the profit is theirs to have taken out.
+   */
+  const cashInLessRevenue = (month: string, types: readonly TxnType[]): number =>
+    sum(
+      feed.filter((g) => g._id.month === month && types.includes(g._id.type)),
+      (g) => {
+        const direction = directionOf(g._id.type, g._id.channel, g._id.detail);
+        return direction === 'in' ? g.amount - revenueInCash(g._id.type, direction, g) : 0;
+      },
+    );
   const countOf = (types: readonly TxnType[], direction: 'in' | 'out'): number =>
     sum(
       feed.filter(
@@ -393,13 +413,15 @@ export async function reportsOverview(period: OverviewPeriod): Promise<ReportsOv
   const susuMonths = book(SUSU_IN, SUSU_OUT);
   const savingsMonths = book(SAVINGS_IN, SAVINGS_OUT);
   const loanMonths = book(LOANS_IN, LOANS_OUT);
+  // "Cash in by book" on the Reports page: revenue left out, as on every
+  // other Cash in figure.
   const flow = months.map((m) => ({
     ...m,
-    susu: cashOf(m.key, SUSU_IN, 'in'),
-    savings: cashOf(m.key, SAVINGS_IN, 'in'),
-    loans: cashOf(m.key, LOANS_IN, 'in'),
-    hp: cashOf(m.key, HP_IN, 'in'),
-    sales: cashOf(m.key, SALES_IN, 'in'),
+    susu: cashInLessRevenue(m.key, SUSU_IN),
+    savings: cashInLessRevenue(m.key, SAVINGS_IN),
+    loans: cashInLessRevenue(m.key, LOANS_IN),
+    hp: cashInLessRevenue(m.key, HP_IN),
+    sales: cashInLessRevenue(m.key, SALES_IN),
   }));
 
   // ---------------------------------------------------------------- susu

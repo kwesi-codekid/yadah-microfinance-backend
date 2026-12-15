@@ -159,13 +159,14 @@ describe('dashboard metrics (WBS 6.1)', () => {
     await seed();
     const m = await dashboardMetrics();
 
-    // Today: internal transfer legs move nothing in cash.
-    expect(m.today.cashIn).toEqual({ count: 3, amount: 13_000 });
+    // Today: internal transfer legs move nothing in cash. The 2,000 repayment
+    // carries 182 of interest (10/110 of it) — revenue, not cash in.
+    expect(m.today.cashIn).toEqual({ count: 3, amount: 13_000 - 182 });
     expect(m.today.cashOut).toEqual({ count: 2, amount: 100_500 });
     expect(m.today.internalMoves.count).toBe(3);
     expect(m.today.in.susuDeposits).toEqual({ count: 1, amount: 1_000 });
     expect(m.today.in.savingsDeposits).toEqual({ count: 1, amount: 10_000 });
-    expect(m.today.in.loanRepayments).toEqual({ count: 1, amount: 2_000 });
+    expect(m.today.in.loanRepayments).toEqual({ count: 1, amount: 2_000 - 182 });
     expect(m.today.in.hpPayments).toEqual({ count: 0, amount: 0 });
     expect(m.today.out.susuPayouts).toEqual({ count: 1, amount: 500 });
     expect(m.today.out.loanDisbursements).toEqual({ count: 1, amount: 100_000 });
@@ -173,7 +174,10 @@ describe('dashboard metrics (WBS 6.1)', () => {
 
     // Month to date: the transfer's savings fee is real revenue.
     expect(m.monthToDate.savingsFees).toEqual({ count: 1, amount: 1_000 });
-    expect(m.monthToDate.totalRevenue).toBe(1_000);
+    // Interest is earned on both repayments — the transfer one too, though it
+    // brought no cash in: 5,000 repaid × 10/110.
+    expect(m.monthToDate.interest).toBe(455);
+    expect(m.monthToDate.totalRevenue).toBe(1_000 + 455);
 
     // Portfolio position.
     expect(m.portfolio.customersActive).toBe(1);

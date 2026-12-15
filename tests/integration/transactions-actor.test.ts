@@ -181,6 +181,7 @@ describe('who recorded a transaction', () => {
       'recordedBy',
       'recordedByType',
       'enteredBy',
+      'interest',
     ]);
   });
 });

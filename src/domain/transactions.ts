@@ -147,6 +147,49 @@ export function isRevenueFee(type: TxnType): boolean {
 }
 
 /**
+ * How much of a row's money is revenue that arrived as cash in.
+ *
+ * Client decision, 4 Dec 2026: revenue is not cash in. Every "Cash in" figure
+ * — the ledger cards, the dashboard, the cash-flow series — shows only the
+ * money that belongs to customers or repays what they owe; the fees and
+ * commission the company keeps show under Revenue alone. A loan processing
+ * fee is revenue in full; a susu deposit that landed a 31st payment carries
+ * its commission inside the deposit.
+ *
+ * The cash itself is still in the drawer: the balance sheet, cash-account
+ * balances and cash handover count it, so `totals.in` stays the physical
+ * cash and this is reported beside it, never subtracted from it.
+ *
+ * Interest is revenue too: the interest share of a cash loan repayment or HP
+ * instalment (`interest`) comes out of cash in the same way. So is the profit
+ * on a counter sale (`profit`: price less cost) — the cost part is the stock
+ * turned back into cash, the profit part is earned.
+ *
+ * Out-direction charges (savings fees, a payout's commission) are never cash
+ * in, and nor is interest on a repayment made from the customer's own
+ * balances (internal), so they return 0 here.
+ */
+export function revenueInCash(type: TxnType, direction: TxnDirection, parts: RowRevenue): number {
+  if (direction !== 'in') return 0;
+  return (isRevenueFee(type) ? parts.fee : 0) + (parts.interest ?? 0) + (parts.profit ?? 0);
+}
+
+/** The revenue a row (or a group of rows) carries, by kind. */
+export interface RowRevenue {
+  /** Charge kept — counted only where `isRevenueFee` says it is kept. */
+  fee: number;
+  /** Interest inside a loan repayment or HP instalment. */
+  interest?: number;
+  /** Counter-sale profit. Office-only: never on a row anyone else is sent. */
+  profit?: number;
+}
+
+/** A row that is nothing but revenue — it adds no entry to a cash-in count. */
+export function isWhollyRevenue(type: TxnType): boolean {
+  return type === 'loan-fee';
+}
+
+/**
  * Who put the row on the ledger — which directory `recordedById` belongs to,
  * and therefore how to read it.
  *

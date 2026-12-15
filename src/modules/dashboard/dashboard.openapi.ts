@@ -34,7 +34,9 @@ const dashboardSummary = z
       ),
     today: z.object({
       day: z.string().describe('Accra calendar day, YYYY-MM-DD'),
-      cashIn: countAmount,
+      cashIn: countAmount.describe(
+        'Cash received, revenue taken out: no loan processing fees, no susu commission',
+      ),
       cashOut: countAmount,
       internalMoves: countAmount.describe('Transfer legs — excluded from cash totals'),
       in: z.object({
@@ -42,7 +44,8 @@ const dashboardSummary = z
         savingsDeposits: countAmount,
         loanRepayments: countAmount,
         loanCharges: countAmount.describe(
-          'Processing fees and cash collateral taken as loans went out',
+          'Cash collateral taken as loans went out. Processing fees are revenue and are ' +
+            'not in cash in (see monthToDate.loanProcessingFees)',
         ),
         hpPayments: countAmount,
         counterSales: countAmount.describe('Outright counter sales'),
@@ -62,7 +65,11 @@ const dashboardSummary = z
       savingsFees: countAmount,
       outrightSalesProfit: countAmount,
       loanProcessingFees: countAmount,
-      totalRevenue: z.number().int(),
+      interest: z
+        .number()
+        .int()
+        .describe('Interest repaid this month on loans and HP agreements, recognised as repaid'),
+      totalRevenue: z.number().int().describe('Every line above, interest included'),
     }),
     portfolio: z.object({
       customersActive: z.number().int(),

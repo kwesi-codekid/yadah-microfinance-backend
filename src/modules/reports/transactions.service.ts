@@ -4,6 +4,7 @@ import {
   directionOf,
   isRevenueFee,
   moduleOf,
+  revenueInCash,
   TXN_MODULES,
   type TxnDirection,
   type RecordedByKind,
@@ -68,6 +69,8 @@ interface RawRow {
   /** Pending-charge rows alone know the actor's role first-hand. */
   initiatedByRole?: string | null;
   balanceAfter?: number;
+  /** Interest inside a loan repayment or HP instalment; absent elsewhere. */
+  interest?: number;
   /** Absent on ledger rows, which are completed by definition. */
   status?: TxnStatus;
   /**
@@ -85,6 +88,12 @@ export interface UnifiedTxnRow {
   direction: TxnDirection;
   amount: number; // pesewas
   fee: number; // pesewas
+  /**
+   * The interest inside `amount`, pesewas: on a loan repayment or an HP
+   * instalment/redemption, the debt's flat-interest share of the payment
+   * (amount × interest ÷ total owed). Revenue, not cash in. 0 elsewhere.
+   */
+  interest: number;
   /**
    * 'completed' for every ledger row. 'pending'/'failed' appear only when
    * includePending is set, and only for Paystack charges that have not been
@@ -122,13 +131,59 @@ export interface TxnTotals {
    * both kinds, and the screens label it accordingly.
    */
   feesCollected: number;
+  /**
+   * The part of `in.amount` that is revenue: loan processing fees and the
+   * susu commission inside a deposit. `in` stays the physical cash received
+   * (the balance sheet and cash handover need it); a "Cash in" card shows
+   * `in.amount − revenueIn`, with the revenue under Revenue alone.
+   */
+  revenueIn: number;
+  /**
+   * Interest earned in the range: the interest share of every loan repayment
+   * and HP instalment/redemption, however it was paid. Revenue, shown beside
+   * `feesCollected`.
+   */
+  interestCollected: number;
+  /**
+   * Profit on counter sales in the range (price less cost), voided sales
+   * excluded. Office-only: present, and inside `revenueIn`, only when the
+   * caller asked for it; absent for everybody else, whose cash in then keeps
+   * the whole sale price.
+   */
+  salesProfit?: number;
+}
+
+/** What a summary of the feed may reveal beyond the rows themselves. */
+export interface TotalsOptions {
+  /** Count counter-sale profit as revenue. The office's alone. */
+  salesProfit?: boolean;
 }
 
 // ---------------------------------------------------------------- union pipeline
 
 interface Branch {
   coll: string;
-  stages: (PipelineStage.Match | PipelineStage.Project)[];
+  stages: (PipelineStage.Match | PipelineStage.Project | PipelineStage.Lookup)[];
+}
+
+/**
+ * The interest inside a payment on a flat-interest debt, as a Mongo
+ * expression: amount × interest ÷ total owed, rounded half up like
+ * `interestPortion` in the income service. Read off the debt joined as `$debt`.
+ *
+ * Rounded per payment here, where the P&L rounds over a debt's running total,
+ * so a range's figure can differ from the P&L's by a pesewa per payment.
+ */
+function interestShareExpr(interestField: string, totalField: string): Record<string, unknown> {
+  const interest = { $ifNull: [{ $arrayElemAt: [`$debt.${interestField}`, 0] }, 0] };
+  const total = { $ifNull: [{ $arrayElemAt: [`$debt.${totalField}`, 0] }, 0] };
+  return {
+    $cond: [
+      { $gt: [total, 0] },
+      { $floor: { $add: [{ $divide: [{ $multiply: ['$amount', interest] }, total] }, 0.5] } },
+      0,
+    ],
+  };
 }
 
 /**
@@ -322,12 +377,15 @@ function buildBranches(
         stages: [
           // A deleted loan takes its repayments with it.
           { $match: { createdAt, ...byCustomer, ...byOrEntered('recordedById'), ...NOT_TRASHED } },
+          { $lookup: { from: 'loans', localField: 'loanId', foreignField: '_id', as: 'debt' } },
           {
             $project: {
               enteredById: 1,
               type: { $literal: 'loan-repayment' },
               amount: 1,
               fee: { $literal: 0 },
+              // Revenue, not cash in (client decision, 4 Dec 2026).
+              interest: interestShareExpr('interestAmount', 'totalDue'),
               customerId: 1,
               refId: '$loanId',
               refKind: { $literal: 'loan' },
@@ -443,10 +501,27 @@ function buildBranches(
       stages: [
         { $match: { createdAt, ...byCustomer, ...by('recordedById') } },
         {
+          $lookup: {
+            from: 'hp-agreements',
+            localField: 'agreementId',
+            foreignField: '_id',
+            as: 'debt',
+          },
+        },
+        {
           $project: {
             type: { $concat: ['hp-', '$type'] },
             amount: 1,
             fee: { $literal: 0 },
+            // A deposit is the customer's own money down and carries no
+            // interest; instalments and redemptions carry the financed interest.
+            interest: {
+              $cond: [
+                { $in: ['$type', ['installment', 'redemption']] },
+                interestShareExpr('interestAmount', 'totalPayable'),
+                0,
+              ],
+            },
             customerId: 1,
             refId: '$agreementId',
             refKind: { $literal: 'hp-agreement' },
@@ -473,6 +548,9 @@ function buildBranches(
             type: { $literal: 'hp-sale' },
             amount: '$total',
             fee: { $literal: 0 },
+            // Price less cost: revenue, not cash in. Office-only — summed into
+            // the totals on request, never copied onto a row (see resolveRows).
+            profit: 1,
             customerId: {
               $ifNull: ['$customerId', new Types.ObjectId(WALK_IN_CUSTOMER_HEX)],
             },
@@ -723,6 +801,7 @@ async function resolveRows(raw: RawRow[]): Promise<UnifiedTxnRow[]> {
       direction: directionOf(r.type, channel, detail),
       amount: r.amount,
       fee: r.fee ?? 0,
+      interest: r.interest ?? 0,
       status: r.status ?? 'completed',
       channel,
       detail,
@@ -752,6 +831,8 @@ function emptyTotals(): TxnTotals {
     out: { count: 0, amount: 0 },
     internal: { count: 0, amount: 0 },
     feesCollected: 0,
+    revenueIn: 0,
+    interestCollected: 0,
   };
 }
 
@@ -766,10 +847,22 @@ interface SummaryGroup {
   count: number;
   amount: number;
   fee: number;
+  interest: number;
+  profit: number;
 }
 
-function totalsFromGroups(groups: SummaryGroup[]): TxnTotals {
+/** The `$group` accumulators every summary of the feed sums. */
+const SUMMARY_SUMS = {
+  count: { $sum: 1 },
+  amount: { $sum: '$amount' },
+  fee: { $sum: '$fee' },
+  interest: { $sum: { $ifNull: ['$interest', 0] } },
+  profit: { $sum: { $ifNull: ['$profit', 0] } },
+} as const;
+
+function totalsFromGroups(groups: SummaryGroup[], options: TotalsOptions = {}): TxnTotals {
   const totals = emptyTotals();
+  if (options.salesProfit) totals.salesProfit = 0;
   for (const g of groups) {
     // Pending and failed Paystack rows are money that has not moved — they
     // appear in the feed but must never reach a cash total.
@@ -780,6 +873,16 @@ function totalsFromGroups(groups: SummaryGroup[]): TxnTotals {
     totals[direction].count += g.count;
     totals[direction].amount += g.amount;
     if (isRevenueFee(g._id.type)) totals.feesCollected += g.fee;
+    totals.interestCollected += g.interest;
+    // Without the office's say-so the profit is not counted at all: the sale
+    // then stays whole in cash in, and nothing hints at the margin.
+    const profit = options.salesProfit ? g.profit : 0;
+    if (totals.salesProfit !== undefined) totals.salesProfit += profit;
+    totals.revenueIn += revenueInCash(g._id.type, direction, {
+      fee: g.fee,
+      interest: g.interest,
+      profit,
+    });
   }
   return totals;
 }
@@ -799,6 +902,10 @@ export interface TxnGroupSummary {
     count: number;
     amount: number;
     fee: number;
+    /** Interest inside the amount (loan repayments, HP instalments). */
+    interest: number;
+    /** Counter-sale profit inside the amount — server-side figures only. */
+    profit: number;
   }[];
 }
 
@@ -809,16 +916,16 @@ export async function transactionGroups(from?: string, to?: string): Promise<Txn
     {
       $group: {
         _id: { type: '$type', channel: '$channel', detail: '$detail', status: '$status' },
-        count: { $sum: 1 },
-        amount: { $sum: '$amount' },
-        fee: { $sum: '$fee' },
+        ...SUMMARY_SUMS,
       },
     },
   ]);
   return {
     from: window.from,
     to: window.to,
-    totals: totalsFromGroups(groups),
+    // Whole-business figures for the dashboard and the books, which already
+    // report the month's sales profit — so the profit counts as revenue here.
+    totals: totalsFromGroups(groups, { salesProfit: true }),
     groups: groups.map((g) => ({
       type: g._id.type,
       direction: directionOf(g._id.type, g._id.channel, g._id.detail),
@@ -826,6 +933,8 @@ export async function transactionGroups(from?: string, to?: string): Promise<Txn
       count: g.count,
       amount: g.amount,
       fee: g.fee,
+      interest: g.interest,
+      profit: g.profit,
     })),
   };
 }
@@ -842,7 +951,14 @@ export interface TransactionsFeed {
   totals: TxnTotals;
 }
 
-export async function listTransactions(query: TransactionsQuery): Promise<TransactionsFeed> {
+/**
+ * One page of the feed. `options.salesProfit` is the office's alone (see
+ * `totalsOptionsFor`): the portal and every other role leave it off.
+ */
+export async function listTransactions(
+  query: TransactionsQuery,
+  options: TotalsOptions = {},
+): Promise<TransactionsFeed> {
   const window = rangeToWindow(query.from, query.to);
   const branches = buildBranches(
     window,
@@ -854,7 +970,7 @@ export async function listTransactions(query: TransactionsQuery): Promise<Transa
     query.enteredForId,
     query.enteredOnly,
   );
-  return runFeed(window, branches, query.page, query.limit);
+  return runFeed(window, branches, query.page, query.limit, options);
 }
 
 /** One page of a union, its full count, and totals over every matching row. */
@@ -863,6 +979,7 @@ async function runFeed(
   branches: Branch[],
   page: number,
   limit: number,
+  options: TotalsOptions = {},
 ): Promise<TransactionsFeed> {
   const [facet] = await SusuDepositModel.aggregate<{
     rows: RawRow[];
@@ -879,9 +996,7 @@ async function runFeed(
           {
             $group: {
               _id: { type: '$type', channel: '$channel', detail: '$detail', status: '$status' },
-              count: { $sum: 1 },
-              amount: { $sum: '$amount' },
-              fee: { $sum: '$fee' },
+              ...SUMMARY_SUMS,
             },
           },
         ],
@@ -896,7 +1011,7 @@ async function runFeed(
     page,
     limit,
     total: facet?.total[0]?.n ?? 0,
-    totals: totalsFromGroups(facet?.groups ?? []),
+    totals: totalsFromGroups(facet?.groups ?? [], options),
   };
 }
 
@@ -914,6 +1029,15 @@ export function scopeTransactionsQuery(
 ): TransactionsQuery {
   const office = actor.role === 'admin' || actor.role === 'manager';
   return office ? query : { ...query, recordedById: new Types.ObjectId(actor.sub) };
+}
+
+/**
+ * What the feed's totals may reveal to this member of staff. Counter-sale
+ * profit is the office's, as the P&L and commission report are: only admin
+ * and manager have it counted as revenue (client decision, 15 Dec 2026).
+ */
+export function totalsOptionsFor(actor: AccessTokenPayload): TotalsOptions {
+  return { salesProfit: actor.role === 'admin' || actor.role === 'manager' };
 }
 
 /** Flat rows for CSV export — same filters, no pagination, capped. */
@@ -959,6 +1083,8 @@ function toCsvRow(r: UnifiedTxnRow): Record<string, unknown> {
     // spreadsheet the office already reads by position.
     recordedByType: r.recordedByKind,
     enteredBy: r.enteredByName ?? '',
+    // The interest inside a repayment or instalment — revenue (15 Dec 2026).
+    interest: r.interest,
   };
 }
 
@@ -1071,6 +1197,9 @@ export async function customerStatement(
     totals[t.direction].count += 1;
     totals[t.direction].amount += t.amount;
     if (isRevenueFee(t.type)) totals.feesCollected += t.fee;
+    totals.interestCollected += t.interest;
+    // A customer's statement: their own sales' margin is never theirs to see.
+    totals.revenueIn += revenueInCash(t.type, t.direction, { fee: t.fee, interest: t.interest });
   }
 
   const savings = await Promise.all(
