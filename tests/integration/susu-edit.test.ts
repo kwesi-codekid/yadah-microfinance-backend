@@ -24,8 +24,19 @@ async function accountWith(daily: number) {
   return oid(account.id);
 }
 
-async function pay(accountId: Types.ObjectId, amount: number) {
-  const r = await susu.recordDeposit(officer, accountId, amount, randomUUID(), 'cash');
+async function pay(accountId: Types.ObjectId, amount: number, payments?: number) {
+  // Without a split a deposit pays one day and keeps the rest in the balance.
+  const planId = (await susu.getAccount(officer, accountId)).plans[0]!.id;
+  const r = await susu.recordDeposit(
+    officer,
+    accountId,
+    amount,
+    randomUUID(),
+    'cash',
+    undefined,
+    undefined,
+    payments === undefined ? undefined : [{ planId, payments }],
+  );
   return oid(r.deposit.id);
 }
 
@@ -69,7 +80,7 @@ describe('the office editing a susu deposit (client request, 18 Dec 2026)', () =
 
   it('carries a completed cycle and its commission to the new day', async () => {
     const accountId = await accountWith(1_000);
-    const depositId = await pay(accountId, 31_000); // the whole cycle at once
+    const depositId = await pay(accountId, 31_000, 31); // the whole cycle at once
     const day = daysAgo(2);
     await susu.editDeposit(officer, accountId, depositId, { occurredOn: day, channel: 'momo' });
 
@@ -92,7 +103,8 @@ describe('the office editing a susu deposit (client request, 18 Dec 2026)', () =
     expect(r.deposit.amount).toBe(3_000);
     expect(accraDay(new Date(r.deposit.createdAt))).toBe(day);
     expect(r.account.balance).toBe(5_000);
-    expect(r.account.plans[0]?.paidInCycle).toBe(5);
+    // One day from the first deposit (its other 1,000 kept over), three from this.
+    expect(r.account.plans[0]?.paidInCycle).toBe(4);
   });
 
   it('keeps the newest-only rule for a new amount, and changes nothing when refused', async () => {
