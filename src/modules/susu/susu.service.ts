@@ -1,8 +1,12 @@
 import mongoose, { Types, type ClientSession } from 'mongoose';
 import { nextAccountNumber } from '../../lib/account-number.js';
 import { audit } from '../../lib/audit.js';
-import { resolveAttribution, type Attribution } from '../../lib/attribution.js';
-import { resolveOccurredAt, resolveRoundEntryDate } from '../../lib/backdating.js';
+import { reattribute, resolveAttribution, type Attribution } from '../../lib/attribution.js';
+import {
+  resolveOccurredAt,
+  resolveOfficeDate,
+  resolveRoundEntryDate,
+} from '../../lib/backdating.js';
 import type { CorrectionOrigin, CorrectionPreparer } from '../../lib/corrections.js';
 import { fuzzyCustomerIds } from '../../lib/fuzzy.js';
 import { AppError } from '../../lib/errors.js';
@@ -18,6 +22,7 @@ import {
   SusuDepositModel,
   SusuPayoutModel,
   SusuPlanModel,
+  TxnCorrectionModel,
   UserModel,
   type Customer,
   type CommissionChannel,
@@ -2995,6 +3000,181 @@ export async function updateDeposit(
         split,
         requestId,
         undefined,
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
+
+  const afterDeposit = await SusuDepositModel.findById(depositId);
+  if (!afterDeposit) throw new AppError('NOT_FOUND', 'Deposit not found', 404);
+  const after = await publicAccount(accountId);
+  emitAdminEvent('susu.deposit.updated', {
+    accountId: accountId.toHexString(),
+    depositId: depositId.toHexString(),
+    amountBefore: deposit.amount,
+    amountAfter: amount,
+    balance: after.balance,
+  });
+  return { deposit: toPublicDeposit(afterDeposit), account: after, replayed: false };
+}
+
+/** What the office may change on a deposit. Only what is set changes. */
+export interface DepositEdit {
+  amount?: number | undefined;
+  split?: readonly PlanSplit[] | undefined;
+  /** The Accra day the money changed hands. */
+  occurredOn?: string | undefined;
+  channel?: 'cash' | 'momo' | undefined;
+  /** `null`: filed under whoever typed it in, with no collector. */
+  collectorId?: Types.ObjectId | null | undefined;
+}
+
+/**
+ * The office editing a deposit: the amount and its split, and the day,
+ * channel and collector (client request, 18 Dec 2026: a manager edits all of
+ * it, the date included).
+ *
+ * The two halves follow different rules. The amount re-credits the plans, so
+ * it keeps the correction's rule — the newest deposit on each plan it paid,
+ * since every later payment is numbered from it. The day, channel and
+ * collector move no money and number nothing, so any live deposit of an open
+ * account takes them. A deposit that completed a cycle carries that cycle's
+ * end and its commission entry with it to the new day. Both halves commit or
+ * roll back together.
+ */
+export async function editDeposit(
+  actor: AccessTokenPayload,
+  accountId: Types.ObjectId,
+  depositId: Types.ObjectId,
+  edit: DepositEdit,
+  requestId?: string,
+): Promise<DepositResult> {
+  const account = await SusuAccountModel.findOne({ _id: accountId, ...NOT_TRASHED });
+  if (!account) throw new AppError('NOT_FOUND', 'Account not found', 404);
+  const deposit = await SusuDepositModel.findOne({ _id: depositId, accountId, ...NOT_TRASHED });
+  if (!deposit) throw new AppError('NOT_FOUND', 'Deposit not found', 404);
+
+  if (account.status !== 'active') {
+    throw new AppError('CANNOT_EDIT', 'The account is closed — it keeps its history', 422);
+  }
+  if (deposit.channel === 'transfer') {
+    throw new AppError(
+      'CANNOT_EDIT',
+      'Deposits created by a transfer cannot be changed on their own',
+      422,
+    );
+  }
+  if (deposit.channel === 'paystack') {
+    throw new AppError(
+      'CANNOT_EDIT',
+      'This was paid through Paystack, so it stays as Paystack recorded it',
+      422,
+    );
+  }
+  if (await TxnCorrectionModel.exists({ txnId: depositId, status: 'pending' })) {
+    throw new AppError(
+      'CANNOT_EDIT',
+      'A correction request is waiting on this deposit — decide it first',
+      422,
+    );
+  }
+
+  const reAmount =
+    edit.amount !== undefined && (edit.amount !== deposit.amount || edit.split !== undefined);
+  const amount = edit.amount ?? deposit.amount;
+  if (reAmount) {
+    await planCorrection(account, await loadPlans(accountId), deposit, amount, edit.split);
+  }
+  const moved = edit.occurredOn !== undefined && edit.occurredOn !== accraDay(deposit.createdAt);
+  const at = moved ? resolveOfficeDate(actor, edit.occurredOn) : deposit.createdAt;
+  const channel = edit.channel ?? deposit.channel;
+  const attribution = await reattribute(
+    {
+      recordedById: deposit.collectorId,
+      ...(deposit.enteredById ? { enteredById: deposit.enteredById } : {}),
+    },
+    edit.collectorId,
+  );
+
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      if (reAmount) {
+        await applyCorrection(
+          session,
+          actor,
+          accountId,
+          depositId,
+          amount,
+          edit.split,
+          requestId,
+          undefined,
+        );
+      }
+
+      const upd = await SusuDepositModel.updateOne(
+        { _id: depositId, ...NOT_TRASHED, createdAt: deposit.createdAt },
+        {
+          $set: {
+            createdAt: at,
+            channel,
+            collectorId: attribution.recordedById,
+            ...(attribution.enteredById ? { enteredById: attribution.enteredById } : {}),
+            updatedAt: new Date(),
+          },
+          ...(attribution.enteredById ? {} : { $unset: { enteredById: '' } }),
+        },
+        // `createdAt` is the day the money moved; Mongoose drops an immutable
+        // timestamp from an update unless told otherwise.
+        { session, timestamps: false, overwriteImmutable: true },
+      );
+      if (upd.matchedCount !== 1) throw conflict();
+
+      // The cycles this deposit completed ended the day it was paid, and their
+      // commission was taken then, through the channel it came in by.
+      if (moved) {
+        await SusuCycleModel.updateMany(
+          { completedByDepositId: depositId, endReason: 'completed' },
+          { $set: { endedAt: at } },
+          { session },
+        );
+      }
+      if (moved || channel !== deposit.channel) {
+        await CommissionModel.updateMany(
+          { depositId },
+          { $set: { takenAt: at, channel: cashChannel(channel) } },
+          { session },
+        );
+      }
+
+      await audit(
+        {
+          actorId: actor.sub,
+          action: 'susu.deposit.edit',
+          entityType: 'susu-deposit',
+          entityId: depositId,
+          amountBefore: deposit.amount,
+          amountAfter: amount,
+          before: {
+            amount: deposit.amount,
+            accraDay: accraDay(deposit.createdAt),
+            channel: deposit.channel,
+            collectorId: deposit.collectorId.toHexString(),
+            ...(deposit.enteredById ? { enteredById: deposit.enteredById.toHexString() } : {}),
+          },
+          after: {
+            amount,
+            accraDay: accraDay(at),
+            channel,
+            collectorId: attribution.recordedById.toHexString(),
+            ...(attribution.enteredById
+              ? { enteredById: attribution.enteredById.toHexString() }
+              : {}),
+          },
+          ...(requestId !== undefined ? { requestId } : {}),
+        },
+        session,
       );
     });
   } finally {

@@ -561,11 +561,17 @@ export const susuPaths: ZodOpenApiPathsObject = {
   '/susu/accounts/{id}/deposits/{depositId}': {
     patch: {
       tags: ['Susu'],
-      summary: 'Correct the most recent deposit’s amount (office only)',
+      summary: 'Edit a deposit: amount, day, channel, collector (office only)',
       description:
-        'Data-entry fixes. The deposit is un-credited and credited afresh at the new amount, ' +
-        'keeping its id and date; plans and balance adjust atomically, including undoing or ' +
-        'completing a cycle. Only the most recent deposit on every plan it paid qualifies. ' +
+        'Only fields sent change; at least one is required. A new amount is a data-entry fix: ' +
+        'the deposit is un-credited and credited afresh at the new amount, ' +
+        'keeping its id; plans and balance adjust atomically, including undoing or ' +
+        'completing a cycle. Only the most recent deposit on every plan it paid takes a new ' +
+        'amount. The day (occurredOn), channel (cash or momo) and collector (collectorId; null ' +
+        'files it under whoever typed it in) change on any live deposit of an active account ' +
+        '(client request, 18 Dec 2026) and move no money; a cycle the deposit completed, and ' +
+        'its commission entry, move to the new day. A new day is placed at the clock time of ' +
+        'the edit and may not be in the future (DATE_IN_FUTURE) or over 730 days back. ' +
         '`split` may be omitted when the deposit paid one plan; a deposit split across plans ' +
         'needs the new split (SPLIT_REQUIRED). Transfer- and Paystack-created deposits are ' +
         'immutable. A teller asks through POST …/corrections and the office applies it.',
@@ -573,13 +579,16 @@ export const susuPaths: ZodOpenApiPathsObject = {
       requestParams: { path: depositIdParam },
       requestBody: jsonBody(updateDepositBody),
       responses: {
-        '200': jsonResponse('Corrected', depositResult),
+        '200': jsonResponse('Edited', depositResult),
+        '400': errorResponse('VALIDATION_ERROR — nothing to change, or not a real date'),
         '403': errorResponse('FORBIDDEN — office only'),
         '404': errorResponse('NOT_FOUND'),
         '409': errorResponse('CONFLICT — concurrent update, retry'),
         '422': errorResponse(
-          'CANNOT_TRASH (not the latest / closed / transfer-created / plan stopped since), ' +
-            'CANNOT_CORRECT, SPLIT_REQUIRED, or INVALID_SPLIT',
+          'CANNOT_EDIT (closed / transfer / Paystack / pending correction request), ' +
+            'CANNOT_TRASH (new amount on a deposit that is not the latest, or plan stopped), ' +
+            'CANNOT_CORRECT, SPLIT_REQUIRED, INVALID_SPLIT, COLLECTOR_NOT_FOUND, DATE_IN_FUTURE, ' +
+            'DATE_TOO_OLD',
         ),
       },
     },

@@ -152,6 +152,31 @@ export const withdrawalBody = z.object({
 });
 export type WithdrawalBody = z.infer<typeof withdrawalBody>;
 
+/**
+ * The office editing a deposit or withdrawal already on the statement (client
+ * request, 18 Dec 2026: a manager edits all of it, the date included, not only
+ * the amount). Every field is optional and only what is sent changes; at least
+ * one must be sent.
+ */
+export const editTxnBody = z
+  .object({
+    /** Pesewas. A deposit keeps its GHS 5 floor; a withdrawal what the account held. */
+    amount: positiveMoneyPesewas.optional(),
+    /** The Accra day the money changed hands. */
+    occurredOn: isoDay.optional(),
+    /** Cash or mobile money. A Paystack charge or a transfer leg is never edited. */
+    channel: z.enum(['cash', 'momo']).optional(),
+    /**
+     * The collector it is filed under. `null` files it under whoever typed it
+     * in — the office's own entry, no collector.
+     */
+    collectorId: objectId.nullable().optional(),
+  })
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
+    message: 'Nothing to change',
+  });
+export type EditTxnBody = z.infer<typeof editTxnBody>;
+
 export const listTxnsQuery = pagination
   .extend({ ...dateRangeFields, format: exportFormat })
   .check((ctx) => {

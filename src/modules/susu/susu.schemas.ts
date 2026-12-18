@@ -134,14 +134,31 @@ export const payoutIdParams = z.object({ id: objectId, payoutId: objectId });
 export type PayoutIdParams = z.infer<typeof payoutIdParams>;
 
 /**
- * A correction re-credits the deposit from scratch at the new amount. The
- * split may be omitted when the deposit paid one plan; a deposit that was
- * split across plans needs the new split spelled out.
+ * The office editing a deposit. A new amount re-credits the deposit from
+ * scratch — the newest deposit on each plan it paid only; the split may be
+ * omitted when it paid one plan, and a deposit split across plans needs the
+ * new split spelled out. The day, channel and collector (client request,
+ * 18 Dec 2026) change on any live deposit and move no money. Only what is
+ * sent changes; at least one field must be sent.
  */
-export const updateDepositBody = z.object({
-  amount: positiveMoneyPesewas,
-  split: depositSplit.optional(),
-});
+export const updateDepositBody = z
+  .object({
+    amount: positiveMoneyPesewas.optional(),
+    split: depositSplit.optional(),
+    /** The Accra day the money changed hands. */
+    occurredOn: isoDay.optional(),
+    /** Cash or mobile money. A Paystack charge or a transfer leg is never edited. */
+    channel: z.enum(['cash', 'momo']).optional(),
+    /** The collector it is filed under; `null` files it under whoever typed it in. */
+    collectorId: objectId.nullable().optional(),
+  })
+  .refine((v) => v.split === undefined || v.amount !== undefined, {
+    message: 'A split needs the amount it splits',
+    path: ['split'],
+  })
+  .refine((v) => Object.values(v).some((x) => x !== undefined), {
+    message: 'Nothing to change',
+  });
 export type UpdateDepositBody = z.infer<typeof updateDepositBody>;
 
 export const listTrashQuery = pagination;

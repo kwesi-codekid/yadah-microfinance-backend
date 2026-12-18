@@ -2,8 +2,12 @@ import mongoose, { Types } from 'mongoose';
 import { MongoServerError } from 'mongodb';
 import { nextAccountNumber } from '../../lib/account-number.js';
 import { audit } from '../../lib/audit.js';
-import { resolveAttribution } from '../../lib/attribution.js';
-import { resolveOccurredAt, resolveRoundEntryDate } from '../../lib/backdating.js';
+import { reattribute, resolveAttribution } from '../../lib/attribution.js';
+import {
+  resolveOccurredAt,
+  resolveOfficeDate,
+  resolveRoundEntryDate,
+} from '../../lib/backdating.js';
 import type { CorrectionPlan, CorrectionPreparer } from '../../lib/corrections.js';
 import { fuzzyCustomerIds } from '../../lib/fuzzy.js';
 import { AppError } from '../../lib/errors.js';
@@ -44,7 +48,11 @@ import {
   type CollectedBy,
 } from '../../models/shared.js';
 import type { ListAccountsQuery, ListTrashQuery, ListTxnsQuery } from './savings.schemas.js';
-import { recordSavingsFee, removeSavingsFee } from '../commissions/commissions.ledger.js';
+import {
+  cashChannel,
+  recordSavingsFee,
+  removeSavingsFee,
+} from '../commissions/commissions.ledger.js';
 
 // ---------------------------------------------------------------- shapes
 
@@ -1969,6 +1977,255 @@ export const prepareTxnCorrection: CorrectionPreparer = async (accountId, txnId)
     },
   };
 };
+
+// ---------------------------------------------------------------- editing
+
+/** What the office may change on a deposit or withdrawal. Only what is set changes. */
+export interface SavingsTxnEdit {
+  amount?: number | undefined;
+  occurredOn?: string | undefined;
+  channel?: 'cash' | 'momo' | undefined;
+  /** `null`: filed under whoever typed it in, with no collector. */
+  collectorId?: Types.ObjectId | null | undefined;
+}
+
+/**
+ * The office editing a deposit or withdrawal — amount, day, channel and the
+ * collector it is filed under (client request, 18 Dec 2026: a manager edits
+ * all of it, the date included). Unlike the amount correction, any live row
+ * qualifies, not only the newest: the account's live transactions are replayed
+ * in ledger order with this one changed, exactly as a delete or restore does,
+ * so every running balance after it is rewritten in the same transaction.
+ *
+ * Refused where the record is not data entry (closure, transfer leg, Paystack
+ * charge), while a teller's correction request is waiting on it, when the
+ * replay would overdraw the account at any point, and — for a withdrawal —
+ * when the amount is more than the account could give up on its (new) day,
+ * or that day already has a withdrawal. The flat fee stays as charged; its
+ * commission entry moves with the day, channel and collector.
+ */
+export async function editSavingsTxn(
+  actor: AccessTokenPayload,
+  accountId: Types.ObjectId,
+  txnId: Types.ObjectId,
+  edit: SavingsTxnEdit,
+  requestId?: string,
+): Promise<{ txn: PublicSavingsTxn; account: PublicSavingsAccount }> {
+  const account = await SavingsAccountModel.findOne({ _id: accountId, ...NOT_TRASHED });
+  if (!account) throw new AppError('NOT_FOUND', 'Account not found', 404);
+  const txn = await SavingsTxnModel.findOne({ _id: txnId, accountId, ...NOT_TRASHED });
+  if (!txn) throw new AppError('NOT_FOUND', 'Transaction not found', 404);
+
+  if (txn.type === 'closure') {
+    throw new AppError('CANNOT_EDIT', 'A closure is final and cannot be changed', 422);
+  }
+  if (txn.channel === 'transfer') {
+    throw new AppError(
+      'CANNOT_EDIT',
+      'Transactions created by a transfer cannot be changed on their own',
+      422,
+    );
+  }
+  if (txn.channel === 'paystack') {
+    throw new AppError(
+      'CANNOT_EDIT',
+      'This was paid through Paystack, so it stays as Paystack recorded it',
+      422,
+    );
+  }
+  if (account.status !== 'active') {
+    throw new AppError(
+      'CANNOT_EDIT',
+      `Account is ${account.status} — closed accounts keep their history`,
+      422,
+    );
+  }
+  const openRequest = await TxnCorrectionModel.exists({ txnId, status: 'pending' });
+  if (openRequest) {
+    throw new AppError(
+      'CANNOT_EDIT',
+      'A correction request is waiting on this transaction — decide it first',
+      422,
+    );
+  }
+
+  // The new values, each falling back to what the row holds now.
+  const amount = edit.amount ?? txn.amount;
+  if (txn.type === 'deposit' && amount < MIN_DEPOSIT) {
+    throw new AppError('AMOUNT_TOO_SMALL', `Deposits start at ${formatGhs(MIN_DEPOSIT)}`, 422, {
+      minimum: MIN_DEPOSIT,
+    });
+  }
+  // A new day is placed at the clock time of the edit, as a backdated entry
+  // is; the same day keeps the row exactly where it was in the statement.
+  const moved = edit.occurredOn !== undefined && edit.occurredOn !== txn.accraDay;
+  const at = moved ? resolveOfficeDate(actor, edit.occurredOn) : txn.createdAt;
+  const day = moved ? accraDay(at) : txn.accraDay;
+  const channel = edit.channel ?? txn.channel;
+  const attribution = await reattribute(
+    {
+      recordedById: txn.recordedById,
+      ...(txn.enteredById ? { enteredById: txn.enteredById } : {}),
+    },
+    edit.collectorId,
+  );
+  const fee = txn.fee ?? 0;
+
+  const session = await mongoose.startSession();
+  let balance = account.balance;
+  try {
+    await session.withTransaction(async () => {
+      if (moved && txn.type === 'withdrawal') {
+        const taken = await SavingsTxnModel.exists({
+          accountId,
+          accraDay: day,
+          countsTowardDailyLimit: true,
+          _id: { $ne: txnId },
+        }).session(session);
+        if (taken) {
+          throw new AppError(
+            'WITHDRAWAL_LIMIT',
+            'That day already has a withdrawal on this account — only one is allowed per day',
+            409,
+          );
+        }
+      }
+
+      const live = await SavingsTxnModel.find({ accountId, ...NOT_TRASHED })
+        .sort({ createdAt: 1, _id: 1 })
+        .session(session);
+      const others = live.filter((t) => !t._id.equals(txnId));
+      const edited = { _id: txn._id, type: txn.type, amount, fee, createdAt: at };
+
+      if (txn.type === 'withdrawal') {
+        // What the account could give up that day, from what it held just
+        // before this row in its new place — as when it was first recorded.
+        const before = others
+          .filter((t) => byLedgerOrder(t, edited) < 0)
+          .reduce((sum, t) => sum + balanceDelta(t), 0);
+        const available = availableToWithdraw(before, isMatured(account, day));
+        if (amount > available) {
+          throw new AppError('EXCEEDS_AVAILABLE', 'Amount exceeds the available balance', 422, {
+            available,
+          });
+        }
+      }
+
+      const { balances, final } = replayBalances(
+        [...others, edited],
+        'EDIT_OVERDRAWS',
+        'That change would leave the account overdrawn at a later point in its history',
+      );
+
+      const upd = await SavingsAccountModel.updateOne(
+        { _id: accountId, status: 'active', balance: account.balance, ...NOT_TRASHED },
+        { $set: { balance: final } },
+        { session },
+      );
+      if (upd.modifiedCount !== 1) {
+        throw new AppError('CONFLICT', 'Account was updated concurrently — retry', 409);
+      }
+      balance = final;
+      for (const t of others) {
+        const b = balances.get(t._id.toHexString()) ?? 0;
+        if (b !== t.balanceAfter) {
+          await SavingsTxnModel.updateOne(
+            { _id: t._id },
+            { $set: { balanceAfter: b } },
+            { session },
+          );
+        }
+      }
+
+      const txnUpd = await SavingsTxnModel.updateOne(
+        { _id: txnId, deletedAt: null, amount: txn.amount, createdAt: txn.createdAt },
+        {
+          $set: {
+            amount,
+            balanceAfter: balances.get(txnId.toHexString()) ?? txn.balanceAfter,
+            channel,
+            accraDay: day,
+            createdAt: at,
+            recordedById: attribution.recordedById,
+            ...(attribution.enteredById ? { enteredById: attribution.enteredById } : {}),
+            updatedAt: new Date(),
+          },
+          ...(attribution.enteredById ? {} : { $unset: { enteredById: '' } }),
+        },
+        // `createdAt` is the day the money moved (see deposit), and Mongoose
+        // drops an immutable timestamp from an update unless told otherwise.
+        { session, timestamps: false, overwriteImmutable: true },
+      );
+      if (txnUpd.modifiedCount !== 1) {
+        throw new AppError('CONFLICT', 'Transaction changed concurrently — retry', 409);
+      }
+      // The fee was earned when, how and by whom the withdrawal was made.
+      if (fee > 0) {
+        await CommissionModel.updateOne(
+          { savingsTxnId: txnId },
+          {
+            $set: {
+              takenAt: at,
+              channel: cashChannel(channel),
+              recordedById: attribution.recordedById,
+            },
+          },
+          { session },
+        );
+      }
+
+      await audit(
+        {
+          actorId: actor.sub,
+          action: 'savings.txn.edit',
+          entityType: 'savings-txn',
+          entityId: txnId,
+          amountBefore: account.balance,
+          amountAfter: final,
+          before: {
+            type: txn.type,
+            amount: txn.amount,
+            accraDay: txn.accraDay,
+            channel: txn.channel,
+            recordedById: txn.recordedById.toHexString(),
+            ...(txn.enteredById ? { enteredById: txn.enteredById.toHexString() } : {}),
+          },
+          after: {
+            type: txn.type,
+            amount,
+            accraDay: day,
+            channel,
+            recordedById: attribution.recordedById.toHexString(),
+            ...(attribution.enteredById
+              ? { enteredById: attribution.enteredById.toHexString() }
+              : {}),
+          },
+          ...(requestId !== undefined ? { requestId } : {}),
+        },
+        session,
+      );
+    });
+  } catch (err) {
+    // Two edits racing a withdrawal onto the same day meet at the unique index.
+    mapDuplicateKey(err);
+  } finally {
+    await session.endSession();
+  }
+
+  const [afterTxn, afterAccount] = await Promise.all([
+    SavingsTxnModel.findById(txnId),
+    SavingsAccountModel.findById(accountId),
+  ]);
+  if (!afterTxn || !afterAccount) throw new AppError('NOT_FOUND', 'Transaction not found', 404);
+  emitAdminEvent('savings.txn.edited', {
+    accountId: accountId.toHexString(),
+    txnId: txnId.toHexString(),
+    type: txn.type,
+    amount,
+    balance,
+  });
+  return { txn: toPublicTxn(afterTxn), account: toPublicSavingsAccount(afterAccount) };
+}
 
 export async function listSavingsTxnTrash(
   _actor: AccessTokenPayload,

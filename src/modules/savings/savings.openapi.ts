@@ -7,6 +7,7 @@ import {
 } from '../corrections/corrections.openapi.js';
 import {
   depositBody,
+  editTxnBody,
   accountNumberBody,
   renumberBody,
   listAccountsQuery,
@@ -274,6 +275,37 @@ export const savingsPaths: ZodOpenApiPathsObject = {
       savingsTxn,
       savingsAccount,
     ),
+    put: {
+      tags: ['Savings'],
+      summary: 'Edit a deposit or withdrawal (office only)',
+      description:
+        'Change the amount, the Accra day (occurredOn), the channel (cash or momo) and the ' +
+        'collector it is filed under (collectorId; null files it under whoever typed it in). ' +
+        'Only fields sent change; at least one is required. Any live row of an active account, ' +
+        'not only the newest: the history is replayed with the change and every later running ' +
+        'balance rewritten. A new day is placed at the clock time of the edit and may not be in ' +
+        'the future or more than 730 days back. A deposit keeps the GHS 5 floor ' +
+        '(AMOUNT_TOO_SMALL); a withdrawal is checked against what the account held just before ' +
+        'it in its new place (EXCEEDS_AVAILABLE, details.available), keeps its flat fee, and ' +
+        'may not move onto a day that already has one (WITHDRAWAL_LIMIT). Refused when the ' +
+        'replay would overdraw the account later (EDIT_OVERDRAWS), and for closures, transfer ' +
+        'legs, Paystack charges, closed accounts and rows with a pending correction request ' +
+        '(CANNOT_EDIT).',
+      security,
+      requestParams: { path: txnIdParam },
+      requestBody: jsonBody(editTxnBody),
+      responses: {
+        '200': jsonResponse('Edited', z.object({ txn: savingsTxn, account: savingsAccount })),
+        '400': errorResponse('VALIDATION_ERROR — nothing to change, or not a real date'),
+        '403': errorResponse('FORBIDDEN — office only'),
+        '404': errorResponse('NOT_FOUND'),
+        '409': errorResponse('CONFLICT, WITHDRAWAL_LIMIT'),
+        '422': errorResponse(
+          'CANNOT_EDIT, AMOUNT_TOO_SMALL, EXCEEDS_AVAILABLE, EDIT_OVERDRAWS, ' +
+            'COLLECTOR_NOT_FOUND, DATE_IN_FUTURE, DATE_TOO_OLD',
+        ),
+      },
+    },
     delete: {
       tags: ['Savings'],
       summary: 'Move a transaction to the trash (office only)',

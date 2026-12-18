@@ -40,3 +40,24 @@ export async function assertActiveCollector(collectorId: Types.ObjectId): Promis
   });
   if (!known) throw new AppError('COLLECTOR_NOT_FOUND', 'That collector is not active', 422);
 }
+
+/**
+ * Who an edited transaction is filed under (client request, 18 Dec 2026: the
+ * office edits all of a transaction, the collector included).
+ *
+ * Left out (`undefined`), it stays as it is. A collector named: the money is
+ * theirs, and whoever typed it in is kept as the one who entered it. `null`:
+ * it was the office's own entry after all, filed under whoever typed it.
+ */
+export async function reattribute(
+  current: Attribution,
+  collectorId: Types.ObjectId | null | undefined,
+): Promise<Attribution> {
+  if (collectorId === undefined) return current;
+  const typist = current.enteredById ?? current.recordedById;
+  if (collectorId === null) return { recordedById: typist };
+  if (!collectorId.equals(current.recordedById)) await assertActiveCollector(collectorId);
+  return collectorId.equals(typist)
+    ? { recordedById: collectorId }
+    : { recordedById: collectorId, enteredById: typist };
+}

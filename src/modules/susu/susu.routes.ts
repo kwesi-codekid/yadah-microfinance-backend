@@ -248,8 +248,9 @@ susuRouter.get(
   },
 );
 
-// Correct the most recent deposit's amount. Office only: a figure already on
-// the ledger is changed by a decision. The counter's door is the request
+// Edit a deposit: a new amount (newest deposit on its plans only), or the day,
+// channel and collector on any deposit (client request, 18 Dec 2026). Office
+// only: a figure already on the ledger is changed by a decision. The counter's door is the request
 // below, which the office applies through this same correction.
 susuRouter.patch(
   '/accounts/:id/deposits/:depositId',
@@ -260,13 +261,21 @@ susuRouter.patch(
       req,
     );
     susuService
-      .updateDeposit(
+      .editDeposit(
         getAuth(req),
         params.id,
         params.depositId,
-        body.amount,
+        {
+          amount: body.amount,
+          split: body.split?.map((s) => ({
+            planId: s.planId.toHexString(),
+            payments: s.payments,
+          })),
+          occurredOn: body.occurredOn,
+          channel: body.channel,
+          collectorId: body.collectorId,
+        },
         req.id as string,
-        body.split?.map((s) => ({ planId: s.planId.toHexString(), payments: s.payments })),
       )
       .then((result) => res.json(result))
       .catch(next);

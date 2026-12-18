@@ -7,6 +7,7 @@ import {
   accountNumberBody,
   renumberBody,
   depositBody,
+  editTxnBody,
   listAccountsQuery,
   listTrashQuery,
   listTxnsQuery,
@@ -18,6 +19,7 @@ import {
   type AccountNumberBody,
   type RenumberBody,
   type DepositBody,
+  type EditTxnBody,
   type ListAccountsQuery,
   type ListTrashQuery,
   type ListTxnsQuery,
@@ -250,6 +252,21 @@ savingsRouter.patch(
     const { params, body } = getValidated<{ params: TxnIdParams; body: CorrectionBody }>(req);
     corrections
       .correct(getAuth(req), 'savings-txn', params.id, params.txnId, body.amount, req.id as string)
+      .then((result) => res.json(result))
+      .catch(next);
+  },
+);
+
+// Edit a deposit or withdrawal outright: amount, day, channel, collector.
+// Office only (client request, 18 Dec 2026). Any live row, not only the newest.
+savingsRouter.put(
+  '/accounts/:id/transactions/:txnId',
+  requireOffice,
+  validate({ params: txnIdParams, body: editTxnBody }),
+  (req, res, next) => {
+    const { params, body } = getValidated<{ params: TxnIdParams; body: EditTxnBody }>(req);
+    savingsService
+      .editSavingsTxn(getAuth(req), params.id, params.txnId, body, req.id as string)
       .then((result) => res.json(result))
       .catch(next);
   },
